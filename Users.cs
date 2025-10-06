@@ -17,6 +17,7 @@ namespace CTOPSlogger
         public bool Active { get; set; }
         public DateTime CreatedAt { get; set; }
         public string Perms { get; set; } // comma separated permissions (e.g., TICKET_BASIC,TICKET_CREMA,OPS_EDIT,PRINT)
+        public string ResetPhraseHash { get; set; } // SHA256 hash of user-defined reset phrase (optional)
     }
 
     public static class UserStore
@@ -25,7 +26,7 @@ namespace CTOPSlogger
         private static readonly string StorePath = Path.Combine(StoreDir, "users.tsv");
         private static readonly object Sync = new object();
         private static List<UserRecord> _cache;
-        private const string Header = "#CTOPS_USERS v1"; // keep same header for backward compatibility
+        private const string Header = "#CTOPS_USERS v2"; // bumped header to v2 for reset phrase support
 
         private static void EnsureLoaded()
         {
@@ -43,17 +44,18 @@ namespace CTOPSlogger
                         return;
                     }
                     var lines = File.ReadAllLines(StorePath, Encoding.UTF8);
-                    if (lines.Length == 0 || !lines[0].StartsWith(Header)) return;
-                    for (int i = 1; i < lines.Length; i++)
+                    if (lines.Length == 0) return;
+                    bool legacy = !lines[0].StartsWith("#CTOPS_USERS");
+                    for (int i = 0; i < lines.Length; i++)
                     {
                         var line = lines[i];
                         if (string.IsNullOrWhiteSpace(line)) continue;
+                        if (i == 0 && line.StartsWith("#CTOPS_USERS")) continue; // header
                         var parts = line.Split('\t');
-                        // legacy lines had 7 fields pre-perms
-                        if (parts.Length < 7) continue;
+                        if (parts.Length < 7) continue; // minimal legacy fields
                         try
                         {
-                            _cache.Add(new UserRecord
+                            var rec = new UserRecord
                             {
                                 Id = int.Parse(parts[0]),
                                 Username = parts[1],
@@ -62,8 +64,10 @@ namespace CTOPSlogger
                                 Role = parts[4],
                                 Active = parts[5] == "1",
                                 CreatedAt = new DateTime(long.Parse(parts[6]), DateTimeKind.Utc),
-                                Perms = parts.Length > 7 ? parts[7] : string.Empty
-                            });
+                                Perms = parts.Length > 7 ? parts[7] : string.Empty,
+                                ResetPhraseHash = parts.Length > 8 ? parts[8] : string.Empty
+                            };
+                            _cache.Add(rec);
                         }
                         catch { }
                     }
@@ -86,7 +90,8 @@ namespace CTOPSlogger
                   .Append(u.Role).Append('\t')
                   .Append(u.Active ? "1" : "0").Append('\t')
                   .Append(u.CreatedAt.Ticks).Append('\t')
-                  .Append(u.Perms ?? string.Empty).Append('\n');
+                  .Append(u.Perms ?? string.Empty).Append('\t')
+                  .Append(u.ResetPhraseHash ?? string.Empty).Append('\n');
             }
             File.WriteAllText(StorePath, sb.ToString(), Encoding.UTF8);
         }
@@ -113,7 +118,8 @@ namespace CTOPSlogger
                 Role = role == "admin" ? "admin" : "user",
                 Active = true,
                 CreatedAt = DateTime.UtcNow,
-                Perms = string.Empty
+                Perms = string.Empty,
+                ResetPhraseHash = string.Empty
             };
             _cache.Add(rec);
             Save();
@@ -165,6 +171,27 @@ namespace CTOPSlogger
             Save();
         }
 
+        public static void SetResetPhrase(int id, string phrase)
+        {
+            EnsureLoaded();
+            var u = _cache.FirstOrDefault(x => x.Id == id); if (u == null) return;
+            if (string.IsNullOrWhiteSpace(phrase)) { u.ResetPhraseHash = string.Empty; }
+            else { u.ResetPhraseHash = HashPhrase(phrase); }
+            Save();
+        }
+
+        public static bool ResetPasswordWithPhrase(string username, string phrase, string newPassword)
+        {
+            EnsureLoaded();
+            var u = _cache.FirstOrDefault(x => x.Active && x.Username.Equals(username, StringComparison.OrdinalIgnoreCase));
+            if (u == null || string.IsNullOrEmpty(u.ResetPhraseHash)) return false;
+            if (!StringComparer.Ordinal.Equals(u.ResetPhraseHash, HashPhrase(phrase))) return false;
+            u.Salt = CreateSalt();
+            u.PasswordHash = HashPassword(u.Salt, newPassword);
+            Save();
+            return true;
+        }
+
         public static bool Verify(string username, string password, out UserRecord rec)
         {
             rec = Get(username);
@@ -200,6 +227,15 @@ namespace CTOPSlogger
                 var data = Encoding.UTF8.GetBytes(salt + password);
                 var hash = sha.ComputeHash(data);
                 return BitConverter.ToString(hash).Replace("-", "");
+            }
+        }
+
+        private static string HashPhrase(string phrase)
+        {
+            using (var sha = SHA256.Create())
+            {
+                var data = Encoding.UTF8.GetBytes("PHRASE::" + phrase.Trim());
+                return BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "");
             }
         }
     }

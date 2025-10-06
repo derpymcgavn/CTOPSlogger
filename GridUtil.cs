@@ -1,0 +1,1 @@
+using System;using System.Windows.Forms;namespace CTOPSlogger{ public static class GridUtil{ public static void AddColumns(DataGridView grid, Tuple<string,int>[] columns){ foreach(var col in columns){ var c = new DataGridViewTextBoxColumn{ HeaderText = col.Item1, Width = col.Item2, Name = col.Item1.Replace(" ","") }; grid.Columns.Add(c); } } } }
